@@ -1,12 +1,12 @@
 #!/bin/sh
-# VLESS(明文) + WS + Cloudflare CDN 一键脚本 — 纯 C 静态二进制, 源站无 TLS
+# VLESS + Encryption + WS + Cloudflare CDN 一键脚本 — 纯 C 静态二进制, 源站无 TLS
 # 用法: sh vless-ws-c.sh [install|info|uninstall]
 # 支持 Debian/Ubuntu(systemd) 与 Alpine(OpenRC), amd64/arm64 通用静态二进制
-# 注意: 无 VLESS Encryption, CF 可见 UUID 与目标地址; 胜在体积小(约77KB)/内存低
+# VLESS Encryption(native/1rtt) 已启用: CF 看不到 UUID 与目标地址; 二进制约101KB
 set -eu
 
 # 二进制下载地址: 改成你 GitHub 仓库的 release 直链, 文件名 vless-ws-amd64 / vless-ws-arm64
-BASE_URL=${BASE_URL:-https://raw.githubusercontent.com/chaox7061/vless-ws/v3.1/bin}
+BASE_URL=${BASE_URL:-https://raw.githubusercontent.com/chaox7061/vless-ws/v4/bin}
 BIN=/usr/local/bin/vless-ws-c
 INFO=/root/vless_ws_c_node.txt
 CONF=/etc/vless-ws-c.conf
@@ -92,6 +92,10 @@ install() {
     UUID=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n' | sed 's/\(........\)\(....\)\(....\)\(....\)\(............\)/\1-\2-4\3-8\4-\5/')
   fi
   WSPATH=$(head -c8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  KEYS=$($BIN genkey) || die "genkey 失败"
+  ENC_KEY=$(echo "$KEYS" | sed -n 's/^enc_key=//p')
+  ENCRYPTION=$(echo "$KEYS" | sed -n 's/^encryption=//p')
+  [ -n "$ENC_KEY" ] && [ -n "$ENCRYPTION" ] || die "genkey 输出异常"
 
   touch $INFO && chmod 600 $INFO
   touch $CONF && chmod 600 $CONF
@@ -99,6 +103,7 @@ install() {
 port=$PORT
 uuid=$UUID
 path=/$WSPATH
+enc_key=$ENC_KEY
 EOF
   service start
 
@@ -106,13 +111,13 @@ EOF
 地址: $DOMAIN
 端口: 443
 UUID: $UUID
-encryption: none
+encryption: $ENCRYPTION
 传输: ws  path: /$WSPATH
 TLS: 开启  SNI/Host: $DOMAIN
 源站端口: $PORT
 
 分享链接:
-vless://$UUID@$DOMAIN:443?encryption=none&security=tls&sni=$DOMAIN&fp=chrome&alpn=http%2F1.1&type=ws&host=$DOMAIN&path=%2F$WSPATH#CF-WS-C
+vless://$UUID@$DOMAIN:443?encryption=$ENCRYPTION&security=tls&sni=$DOMAIN&fp=chrome&alpn=http%2F1.1&type=ws&host=$DOMAIN&path=%2F$WSPATH#CF-WS-C
 EOF
   echo; cat $INFO
   printf "\n已保存到 %s\n" "$INFO"
