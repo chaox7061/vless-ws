@@ -74,67 +74,116 @@ static int again(void){ return errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR; 
 // ---------- 连接状态与 WS 解帧 ----------
 enum { ST_HS, ST_VLESS, ST_CONN, ST_RELAY, ST_DRAIN };
 typedef struct conn {
-  int c,t,stage,ceof,teof,fin;
+  int c,t,stage,ceof,teof,fin,ws_frag,tshut,ws_active,ws_opcode,ws_close;
+  uint64_t ws_left; uint8_t ws_mask[4],ws_moff;
   char req[8192]; size_t req_n;
   uint8_t in[BUFSZ];      size_t in_n;
   uint8_t up[BUFSZ];      size_t up_n,up_off;
   uint8_t out[BUFSZ+512]; size_t out_n,out_off;
-  uint64_t left; uint8_t mask[4]; unsigned mpos;
+  
   struct addrinfo *res,*ai; time_t deadline,last,sent,closing,drain_end;
   struct conn *next;
 } conn_t;
 
-// 控制帧(<=125)追加到下行队列, 空间不够返回 -1
+// 控制帧(<=125)追加到下行队列。队列满时不消费输入帧，稍后重试。
 static int queue_ctl(conn_t*k,int op,const uint8_t*d,size_t len){
   if(k->out_off){ k->out_n-=k->out_off; memmove(k->out,k->out+k->out_off,k->out_n); k->out_off=0; }
   if(k->out_n+2+len>sizeof k->out) return -1;
-  k->out[k->out_n++]=0x80|op; k->out[k->out_n++]=len;
+  k->out[k->out_n++]=(uint8_t)(0x80|op); k->out[k->out_n++]=(uint8_t)len;
   if(len) memcpy(k->out+k->out_n,d,len);
   k->out_n+=len; return 0;
 }
-// 流式解帧 in -> up, 支持任意大小的帧; 返回 -1 表示 close 帧或协议错误
+// 增量/流式 WebSocket 解帧。大帧不要求一次装入 in[]；up[] 满时暂停，待目标端写出后继续。
+// 返回 -1=协议错误，0=正常/需要更多数据，1=收到 Close（已排入 Close 应答）。
 static int parse(conn_t*k){
-  size_t p=0; int rc=0;
+  size_t p=0;
   for(;;){
     size_t av=k->in_n-p;
-    if(k->left){
-      size_t m=av; if(m>k->left) m=k->left;
-      if(m>sizeof k->up-k->up_n) m=sizeof k->up-k->up_n;
-      if(!m) break;
-      for(size_t i=0;i<m;i++) k->up[k->up_n++]=k->in[p++]^k->mask[k->mpos++&3];
-      k->left-=m; continue; }
-    if(av<2) break;
-    const uint8_t*h=k->in+p;
-    int op=h[0]&0x0f, masked=h[1]&0x80; uint64_t len=h[1]&0x7f;
-    size_t ext=len==126?2:len==127?8:0, hl=2+ext+(masked?4:0);
-    if(av<hl) break;
-    if(ext){ len=0; for(size_t i=0;i<ext;i++) len=(len<<8)|h[2+i]; }
-    uint8_t mask[4]={0}; if(masked) memcpy(mask,h+2+ext,4);
-    if(op>=8){                                    // 控制帧
-      if(len>125||op==8){ rc=-1; break; }
-      if(av<hl+len) break;
-      if(op==9){ uint8_t tmp[125]; for(size_t i=0;i<len;i++) tmp[i]=h[hl+i]^mask[i&3];
-        if(queue_ctl(k,10,tmp,len)) break; }
-      p+=hl+len; continue; }
-    memcpy(k->mask,mask,4); k->mpos=0; k->left=len; p+=hl;
+    if(!k->ws_active){
+      if(av<2) break;
+      const uint8_t *h=k->in+p;
+      int fin=(h[0]&0x80)!=0, op=h[0]&0x0f;
+      if((h[0]&0x70)!=0 || !(h[1]&0x80)) return -1;
+      uint64_t len=h[1]&0x7f;
+      size_t ext=len==126?2:len==127?8:0, hl=2+ext+4;
+      if(av<hl) break;
+      if(ext){
+        len=0;
+        if(ext==8 && (h[2]&0x80)) return -1;
+        for(size_t i=0;i<ext;i++) len=(len<<8)|h[2+i];
+        if((ext==2&&len<126)||(ext==8&&len<65536)) return -1;
+      }
+      int control=(op&8)!=0;
+      if(control){
+        if(!fin || len>125 || (op!=8&&op!=9&&op!=10)) return -1;
+        if(av<hl+(size_t)len) break;
+        uint8_t tmp[125], mask[4]; memcpy(mask,h+2+ext,4);
+        const uint8_t *payload=h+hl;
+        for(size_t i=0;i<(size_t)len;i++) tmp[i]=payload[i]^mask[i&3];
+        if(op==9){ if(queue_ctl(k,10,tmp,(size_t)len)) break; }
+        else if(op==8){
+          if(len==1) return -1;
+          if(len>=2){ unsigned code=((unsigned)tmp[0]<<8)|tmp[1];
+            if(code<1000 || code==1004 || code==1005 || code==1006 || code==1015 || code>=5000) return -1; }
+          if(queue_ctl(k,8,tmp,(size_t)len)) break;
+          p+=hl+(size_t)len; k->ws_close=1;
+          k->in_n-=p; memmove(k->in,k->in+p,k->in_n);
+          return 1;
+        }
+        p+=hl+(size_t)len;
+        continue;
+      }
+      if(op==2){ if(k->ws_frag) return -1; k->ws_frag=!fin; }
+      else if(op==0){ if(!k->ws_frag) return -1; if(fin) k->ws_frag=0; }
+      else return -1;
+      memcpy(k->ws_mask,h+2+ext,4); k->ws_moff=0;
+      k->ws_left=len; k->ws_active=1; k->ws_opcode=op;
+      p+=hl;
+      if(!k->ws_left){ k->ws_active=0; continue; }
+    }
+    av=k->in_n-p;
+    if(!av) break;
+    size_t room=sizeof(k->up)-k->up_n;
+    if(!room) break;
+    uint64_t take64=k->ws_left;
+    if(take64>av) take64=av;
+    if(take64>room) take64=room;
+    size_t take=(size_t)take64;
+    for(size_t i=0;i<take;i++) k->up[k->up_n+i]=k->in[p+i]^k->ws_mask[(k->ws_moff+i)&3];
+    k->up_n+=take; p+=take; k->ws_moff=(uint8_t)((k->ws_moff+take)&3); k->ws_left-=take;
+    if(!k->ws_left) k->ws_active=0;
+    if(take==0 || k->up_n==sizeof(k->up)) break;
   }
-  k->in_n-=p; memmove(k->in,k->in+p,k->in_n);
-  return rc;
+  if(p){ k->in_n-=p; memmove(k->in,k->in+p,k->in_n); }
+  return 0;
 }
 // VLESS 头: 返回头长度, 0=数据不够, -1=错误
 static int vless_hdr(const uint8_t*b,size_t n,const uint8_t*uuid,char*host,int*port){
   if(n<18) return 0;
-  if(b[0]!=0||memcmp(b+1,uuid,16)) return -1;
-  size_t p=18+b[17];
-  if(n<p+5) return 0;
-  if(b[p]!=1) return -1;                          // 仅 TCP
-  *port=(b[p+1]<<8)|b[p+2]; int atyp=b[p+3]; p+=4;
-  size_t al=atyp==1?4:atyp==3?16:atyp==2?b[p++]:0;
-  if(!al) return -1;
-  if(n<p+al) return 0;
-  if(atyp==2){ memcpy(host,b+p,al); host[al]=0; }
-  else if(!inet_ntop(atyp==1?AF_INET:AF_INET6,b+p,host,256)) return -1;
-  return p+al;
+  if(b[0]!=0 || memcmp(b+1,uuid,16)) return -1;
+  size_t p=18+(size_t)b[17];
+  if(p>n) return 0;
+  if(n-p<4) return 0;
+  if(b[p]!=1) return -1;                       // 仅支持 TCP
+  *port=((int)b[p+1]<<8)|b[p+2];
+  if(*port==0) return -1;
+  int atyp=b[p+3]; p+=4;
+  size_t al=0;
+  if(atyp==1) al=4;                            // IPv4
+  else if(atyp==2){
+    if(p>=n) return 0;
+    al=b[p++];
+    if(al==0) return -1;
+  }else if(atyp==3) al=16;                     // IPv6
+  else return -1;
+  if(n-p<al) return 0;
+  if(atyp==2){
+    if(al>=256) return -1;
+    memcpy(host,b+p,al); host[al]=0;
+    for(size_t i=0;i<al;i++)
+      if((unsigned char)host[i]<=0x20 || (unsigned char)host[i]>=0x7f) return -1;
+  }else if(!inet_ntop(atyp==1?AF_INET:AF_INET6,b+p,host,256)) return -1;
+  return (int)(p+al);
 }
 // ---------- 单进程事件循环 ----------
 static uint8_t g_uuid[16]; static char g_path[256];
@@ -167,63 +216,117 @@ static int dial_next(conn_t*k){
     k->ai=k->ai->ai_next; }
   return -1; }
 
-static int hs_done(conn_t*k){                    // 请求头齐了: 校验并回 101
-  char*end=strstr(k->req,"\r\n\r\n"); if(!end) return 0;
-  size_t hlen=end+4-k->req, extra=k->req_n-hlen;
+static int header_has_token(const char *value,const char *token){
+  size_t n=strlen(token);
+  while(*value){
+    while(*value && (*value==',' || isspace((unsigned char)*value))) value++;
+    const char *s=value;
+    while(*value && *value!=',') value++;
+    const char *e=value;
+    while(e>s && isspace((unsigned char)e[-1])) e--;
+    if((size_t)(e-s)==n && !strncasecmp(s,token,n)) return 1;
+  }
+  return 0;
+}
+static int valid_ws_key(const char *s){
+  if(strlen(s)!=24 || s[22]!='=' || s[23]!='=') return 0;
+  for(int i=0;i<22;i++)
+    if(!(isalnum((unsigned char)s[i]) || s[i]=='+' || s[i]=='/')) return 0;
+  return 1;
+}
+static int hs_done(conn_t*k){
+  char *end=strstr(k->req,"\r\n\r\n");
+  if(!end) return 0;
+  size_t hlen=(size_t)(end+4-k->req), extra=k->req_n-hlen;
   if(extra>sizeof k->in) return -1;
-  memcpy(k->in,k->req+hlen,extra); k->in_n=extra; end[2]=0;
-  char method[16],path[512];
-  if(sscanf(k->req,"%15s %511s",method,path)!=2) return -1;
-  char*key=NULL;
-  for(char*line=strtok(k->req,"\r\n");line;line=strtok(NULL,"\r\n"))
-    if(!strncasecmp(line,"Sec-WebSocket-Key:",18)){ key=line+18; while(*key==' ')key++; }
-  if(strcmp(method,"GET")||strcmp(path,g_path)||!key){
-    const char*r="HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    queue_raw(k,r,strlen(r)); k->stage=ST_DRAIN; k->drain_end=now()+2; return 1; }
-  char combo[256]; snprintf(combo,sizeof combo,"%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11",key);
+  if(extra){ memcpy(k->in,k->req+hlen,extra); k->in_n=extra; }
+  *end=0;
+  char *save=NULL, *line=strtok_r(k->req,"\r\n",&save);
+  if(!line) return -1;
+  char method[8],path[512],version[16],key[64]="";
+  if(sscanf(line,"%7s %511s %15s",method,path,version)!=3) return -1;
+  int upgrade=0,connection=0,version_ok=0;
+  while((line=strtok_r(NULL,"\r\n",&save))){
+    char *colon=strchr(line,':'); if(!colon) return -1;
+    *colon++=0;
+    while(*colon==' '||*colon=='\t') colon++;
+    char *v_end=colon+strlen(colon);
+    while(v_end>colon && (v_end[-1]==' '||v_end[-1]=='\t')) *--v_end=0;
+    if(!strcasecmp(line,"Upgrade")) upgrade=header_has_token(colon,"websocket");
+    else if(!strcasecmp(line,"Connection")) connection=header_has_token(colon,"Upgrade");
+    else if(!strcasecmp(line,"Sec-WebSocket-Version")) version_ok=!strcmp(colon,"13");
+    else if(!strcasecmp(line,"Sec-WebSocket-Key")){
+      if(key[0]) return -1;
+      snprintf(key,sizeof key,"%s",colon);
+    }
+  }
+  if(strcmp(method,"GET") || strcmp(version,"HTTP/1.1") ||
+     strcmp(path,g_path) || !upgrade || !connection || !version_ok ||
+     !valid_ws_key(key)){
+    const char *r="HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    if(queue_raw(k,r,strlen(r))) return -1;
+    k->stage=ST_DRAIN; k->drain_end=now()+2; return 1;
+  }
+  char combo[128];
+  snprintf(combo,sizeof combo,"%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11",key);
   uint8_t digest[20]; sha1((uint8_t*)combo,strlen(combo),digest);
   char accept[64]; b64(digest,20,accept);
   char resp[512];
   int rl=snprintf(resp,sizeof resp,
     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
     "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",accept);
-  if(queue_raw(k,resp,rl)) return -1;
-  k->stage=ST_VLESS; return 1; }
-
-static int vless_done(conn_t*k){                 // 解帧并解析 VLESS 头, 发起连接
-  if(parse(k)) return -1;
+  if(rl<0 || (size_t)rl>=sizeof resp || queue_raw(k,resp,(size_t)rl)) return -1;
+  k->stage=ST_VLESS; return 1;
+}
+static int vless_done(conn_t*k){
+  int pr=parse(k); if(pr<0) return -1;
   char host[256]; int port=0;
   int h=vless_hdr(k->up,k->up_n,g_uuid,host,&port);
-  if(h<=0) return h;
-  k->up_off=h; if(k->up_off==k->up_n) k->up_off=k->up_n=0;
-  struct addrinfo hints={.ai_socktype=SOCK_STREAM}; char ps[8];
-  snprintf(ps,sizeof ps,"%d",port);
-  if(getaddrinfo(host,ps,&hints,&k->res)) return -1;   // DNS 同步解析(通常本地缓存/很快)
+  if(h<=0) return (pr==1 || k->ws_close) ? -1 : h;
+  k->up_off=(size_t)h;
+  if(k->up_off==k->up_n) k->up_off=k->up_n=0;
+  struct addrinfo hints={.ai_socktype=SOCK_STREAM,.ai_family=AF_UNSPEC};
+  char ps[8]; snprintf(ps,sizeof ps,"%d",port);
+  if(getaddrinfo(host,ps,&hints,&k->res)) return -1;
   k->ai=k->res;
   int r=dial_next(k);
   if(r<0) return -1;
   k->stage=r?ST_RELAY:ST_CONN;
-  if(r){ uint8_t rh[4]={0x82,2,0,0}; queue_raw(k,rh,4); k->last=k->sent=now(); }
-  return 1; }
-
+  if(pr==1 || k->ws_close) k->ceof=1;
+  if(r){
+    uint8_t rh[4]={0x82,2,0,0};
+    if(queue_raw(k,rh,sizeof rh)) return -1;
+    k->last=k->sent=now();
+  }
+  return 1;
+}
+static int vless_done(conn_t*k);
 // 每条连接的周期检查; 返回 -1 表示关闭
 static int conn_tick(conn_t*k){
   time_t tm=now();
-  if(k->stage==ST_HS||k->stage==ST_VLESS){ if(tm>k->deadline) return -1; return 0; }
+  if(k->stage==ST_HS){ if(tm>k->deadline) return -1; return 0; }
+  if(k->stage==ST_VLESS){ if(tm>k->deadline) return -1; return vless_done(k)<0?-1:0; }
   if(k->stage==ST_CONN){
     if(tm>k->deadline){ close(k->t); k->t=-1; k->ai=k->ai->ai_next;
       int r=dial_next(k); if(r<0) return -1;
       if(r){ k->stage=ST_RELAY; uint8_t rh[4]={0x82,2,0,0}; queue_raw(k,rh,4); k->last=k->sent=tm; } }
     return 0; }
   if(k->stage==ST_DRAIN) return (k->out_off>=k->out_n&&tm>k->drain_end)?-1:0;
-  // ST_RELAY
-  if(!k->ceof&&parse(k)) k->ceof=1;
+  // ST_RELAY：允许 TCP 半关闭，客户端停止上传后仍继续排空目标端下行
+  if(!k->ceof){ int pr=parse(k); if(pr<0 || pr>0) k->ceof=1; }
   out_compact(k);
-  if(k->teof&&!k->fin&&!k->out_n){ uint8_t code[2]={0x03,0xe8}; queue_ctl(k,8,code,2); k->fin=1; }
-  if(k->fin&&!k->out_n){ shutdown(k->c,SHUT_WR); k->stage=ST_DRAIN; k->drain_end=tm+2; return 0; }
-  if(k->ceof&&k->up_off>=k->up_n){ shutdown(k->c,SHUT_WR); if(k->t>=0)shutdown(k->t,SHUT_WR);
-    k->stage=ST_DRAIN; k->drain_end=tm+2; return 0; }
-  if((k->ceof||k->teof)&&!k->closing) k->closing=tm;
+  if(k->ceof && k->up_off>=k->up_n && !k->tshut && k->t>=0){
+    shutdown(k->t,SHUT_WR); k->tshut=1;
+  }
+  if(k->teof && !k->fin && !k->out_n){
+    uint8_t code[2]={0x03,0xe8};
+    if(queue_ctl(k,8,code,2)) return -1;
+    k->fin=1;
+  }
+  if(k->fin && !k->out_n){
+    shutdown(k->c,SHUT_WR); k->stage=ST_DRAIN; k->drain_end=tm+2; return 0;
+  }
+  if((k->ceof||k->teof) && !k->closing) k->closing=tm;
   if(k->closing?tm-k->closing>=LINGER_SEC:tm-k->last>=IDLE_SEC) return -1;
   if(!k->closing&&!k->out_n&&tm-k->sent>=PING_SEC){ queue_ctl(k,9,NULL,0); k->sent=tm; }
   return 0; }
@@ -232,16 +335,30 @@ static void on_client_read(conn_t*k){
   if(k->stage==ST_HS){
     if(k->req_n>=sizeof k->req-1){ k->stage=ST_DRAIN; k->drain_end=now(); return; }
     ssize_t r=read(k->c,k->req+k->req_n,sizeof k->req-1-k->req_n);
-    if(r>0){ k->req_n+=r; k->req[k->req_n]=0; if(hs_done(k)<0){ k->stage=ST_DRAIN; k->drain_end=now(); } }
+    if(r>0){
+      k->req_n+=(size_t)r; k->req[k->req_n]=0;
+      int hr=hs_done(k);
+      if(hr<0){ k->stage=ST_DRAIN; k->drain_end=now(); }
+      else if(hr>0 && k->stage==ST_VLESS && k->in_n){
+        if(vless_done(k)<0){ k->stage=ST_DRAIN; k->drain_end=now(); }
+      }
+    }
     else if(!r||!again()){ k->stage=ST_DRAIN; k->drain_end=now(); }
     return; }
   if(k->stage==ST_DRAIN){ uint8_t buf[4096];
     if(read(k->c,buf,sizeof buf)<=0&&!again()) k->drain_end=0;
     return; }
+  if(k->in_n>=sizeof k->in) return;
   ssize_t r=read(k->c,k->in+k->in_n,sizeof k->in-k->in_n);
-  if(r>0){ k->in_n+=r;
-    if(k->stage==ST_VLESS){ if(vless_done(k)<0){ k->stage=ST_DRAIN; k->drain_end=now(); } }
-    else if(k->left||(k->in[0]&0x0f)<8) k->last=now(); }   // pong 不算活跃
+  if(r>0){
+    k->in_n+=(size_t)r;
+    if(k->stage==ST_VLESS){
+      if(vless_done(k)<0){ k->stage=ST_DRAIN; k->drain_end=now(); }
+    }else if(k->stage==ST_CONN || k->stage==ST_RELAY){
+      int pr=parse(k); if(pr<0 || pr>0) k->ceof=1;
+      if(k->up_n) k->last=now();
+    }
+  }
   else if(!r||!again()){
     if(k->stage==ST_RELAY) k->ceof=1;
     else { k->stage=ST_DRAIN; k->drain_end=now(); } } }
@@ -251,30 +368,48 @@ static void on_client_write(conn_t*k){
   if(r>0){ k->out_off+=r; k->sent=now(); out_compact(k); }
   else if(!again()){ k->stage=ST_DRAIN; k->drain_end=0; k->out_n=k->out_off=0; } }
 
-static void on_target(conn_t*k,int writable){
+static void on_target(conn_t*k,short revents){
   if(k->stage==ST_CONN){
+    if(!(revents&(POLLOUT|POLLERR|POLLHUP))) return;
     int e=0; socklen_t el=sizeof e;
     if(getsockopt(k->t,SOL_SOCKET,SO_ERROR,&e,&el)||e){
-      close(k->t); k->t=-1; k->ai=k->ai->ai_next;
+      close(k->t); k->t=-1; if(k->ai) k->ai=k->ai->ai_next;
       int r=dial_next(k);
       if(r<0){ k->stage=ST_DRAIN; k->drain_end=now(); return; }
-      if(!r) return; }
-    k->stage=ST_RELAY; uint8_t rh[4]={0x82,2,0,0}; queue_raw(k,rh,4);
-    k->last=k->sent=now(); return; }
-  if(writable){
-    ssize_t r=write(k->t,k->up+k->up_off,k->up_n-k->up_off);
-    if(r>0){ k->up_off+=r; k->last=now(); }
-    else if(!again()){ k->up_off=k->up_n; k->teof=1; }
-    if(k->up_off>=k->up_n) k->up_off=k->up_n=0;
-    return; }
-  out_compact(k);
-  if(k->out_n) return;
-  ssize_t r=read(k->t,k->out+4,BUFSZ);
-  if(r>0){ k->last=now();
-    if(r<126){ k->out[2]=0x82; k->out[3]=r; k->out_off=2; }
-    else { k->out[0]=0x82; k->out[1]=126; k->out[2]=r>>8; k->out[3]=r; k->out_off=0; }
-    k->out_n=r+4; }
-  else if(!r||!again()) k->teof=1; }
+      if(!r) return;
+    }
+    k->stage=ST_RELAY; uint8_t rh[4]={0x82,2,0,0};
+    if(queue_raw(k,rh,4)){ k->stage=ST_DRAIN; k->drain_end=now(); return; }
+    k->last=k->sent=now();
+    // 不 return：本轮若同时可读/可写，继续处理，避免丢失边沿之外的进展。
+  }
+  if(k->stage!=ST_RELAY) return;
+  if(revents&(POLLOUT|POLLERR|POLLHUP)){
+    if(k->up_off<k->up_n){
+      ssize_t w=write(k->t,k->up+k->up_off,k->up_n-k->up_off);
+      if(w>0){ k->up_off+=(size_t)w; k->last=now(); }
+      else if(w<0&&!again()){ k->up_off=k->up_n; k->teof=1; }
+      if(k->up_off>=k->up_n) k->up_off=k->up_n=0;
+    }
+  }
+  // 关键：目标 socket 同时订阅 POLLIN 与 POLLOUT；上传未写完也持续读取下行。
+  if((revents&(POLLIN|POLLHUP|POLLERR)) && !k->teof){
+    out_compact(k);
+    size_t free_n=sizeof(k->out)-k->out_n;
+    if(free_n>4){
+      size_t cap=free_n-4; if(cap>BUFSZ) cap=BUFSZ;
+      ssize_t rd=read(k->t,k->out+k->out_n+4,cap);
+      if(rd>0){
+        size_t hdr=(rd<126)?2:4;
+        if(hdr==2){ memmove(k->out+k->out_n+2,k->out+k->out_n+4,(size_t)rd);
+          k->out[k->out_n]=0x82; k->out[k->out_n+1]=(uint8_t)rd; }
+        else { k->out[k->out_n]=0x82; k->out[k->out_n+1]=126;
+          k->out[k->out_n+2]=(uint8_t)((unsigned)rd>>8); k->out[k->out_n+3]=(uint8_t)rd; }
+        k->out_n+=hdr+(size_t)rd; k->last=now();
+      }else if(rd==0 || (rd<0&&!again())) k->teof=1;
+    }
+  }
+}
 
 int main(int argc,char**argv){
   char port_s[16]="",uuid_s[64]="";
@@ -295,18 +430,26 @@ int main(int argc,char**argv){
     snprintf(uuid_s,sizeof uuid_s,"%s",argv[2]);
     snprintf(g_path,sizeof g_path,"%s",argv[3]);
   }else{ fprintf(stderr,"用法: %s -c <conf> | <port> <uuid> <path>\n",argv[0]); return 1; }
+  char *port_end=NULL;
+  errno=0; long port_num=strtol(port_s,&port_end,10);
+  if(errno || !port_s[0] || !port_end || *port_end || port_num<1 || port_num>65535){
+    fprintf(stderr,"port 必须是 1-65535 的整数\n"); return 1;
+  }
+  if(g_path[0]!='/' || strlen(g_path)>=sizeof g_path){
+    fprintf(stderr,"path 必须以 / 开头且长度有效\n"); return 1;
+  }
   if(parse_uuid(uuid_s,g_uuid)){ fprintf(stderr,"uuid 格式不对\n"); return 1; }
   signal(SIGPIPE,SIG_IGN);
   int on=1,off=0,s=socket(AF_INET6,SOCK_STREAM,0);
   if(s>=0){
     setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);
     setsockopt(s,IPPROTO_IPV6,IPV6_V6ONLY,&off,sizeof off);
-    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(atoi(port_s))};
+    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons((uint16_t)port_num)};
     if(bind(s,(struct sockaddr*)&addr,sizeof addr)){ close(s); s=-1; } }
   if(s<0){
     s=socket(AF_INET,SOCK_STREAM,0);
     if(s>=0){ setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);
-      struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(atoi(port_s))};
+      struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons((uint16_t)port_num)};
       if(bind(s,(struct sockaddr*)&addr,sizeof addr)){ close(s); s=-1; } } }
   if(s<0||listen(s,128)||nonblock(s)){ perror("bind/listen"); return 1; }
   printf("vless-ws listening :%s (single process)\n",port_s); fflush(stdout);
@@ -326,7 +469,9 @@ int main(int argc,char**argv){
         if(k->stage==ST_CONN) tev|=POLLOUT;
         else if(k->stage==ST_RELAY){
           if(k->up_off<k->up_n) tev|=POLLOUT;
-          else if(!k->teof&&k->out_off>=k->out_n) tev|=POLLIN; }
+          out_compact(k);
+          if(!k->teof && sizeof(k->out)-k->out_n>4) tev|=POLLIN;
+        }
         if(tev){ pf[n]=(struct pollfd){k->t,tev,0}; owner[n]=k; is_tgt[n]=1; n++; } }
     }
     int r=poll(pf,n,1000);
@@ -344,7 +489,7 @@ int main(int argc,char**argv){
         conn_t*k=owner[i];
         // 连接可能已在本轮被释放: 确认仍在链表中
         conn_t*q=g_conns; while(q&&q!=k) q=q->next; if(!q) continue;
-        if(is_tgt[i]) on_target(k,pf[i].events&POLLOUT);
+        if(is_tgt[i]) on_target(k,pf[i].revents);
         else{
           if(pf[i].revents&(POLLIN|POLLHUP|POLLERR)) on_client_read(k);
           if((pf[i].revents&POLLOUT)&&k->out_off<k->out_n) on_client_write(k); }
