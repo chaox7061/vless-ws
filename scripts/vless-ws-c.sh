@@ -6,9 +6,10 @@
 set -eu
 
 # 二进制下载地址: 改成你 GitHub 仓库的 release 直链, 文件名 vless-ws-amd64 / vless-ws-arm64
-BASE_URL=${BASE_URL:-https://raw.githubusercontent.com/chaox7061/vless-ws/v2/bin}
+BASE_URL=${BASE_URL:-https://raw.githubusercontent.com/chaox7061/vless-ws/v2.1/bin}
 BIN=/usr/local/bin/vless-ws-c
 INFO=/root/vless_ws_c_node.txt
+CONF=/etc/vless-ws-c.conf
 die() { echo "错误: $*" >&2; exit 1; }
 
 service() { # $1=start|remove
@@ -20,7 +21,7 @@ service() { # $1=start|remove
 Description=VLESS WS (C)
 After=network.target
 [Service]
-ExecStart=$BIN $PORT $UUID /$WSPATH
+ExecStart=$BIN -c $CONF
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target
@@ -41,7 +42,7 @@ EOF
         cat >/etc/init.d/vless-ws-c <<EOF
 #!/sbin/openrc-run
 command=$BIN
-command_args="$PORT $UUID /$WSPATH"
+command_args="-c $CONF"
 command_background=yes
 pidfile=/run/vless-ws-c.pid
 error_log=/var/log/vless-ws-c.log
@@ -93,6 +94,12 @@ install() {
   WSPATH=$(head -c8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 
   touch $INFO && chmod 600 $INFO
+  touch $CONF && chmod 600 $CONF
+  cat >$CONF <<EOF
+port=$PORT
+uuid=$UUID
+path=/$WSPATH
+EOF
   service start
 
   cat >$INFO <<EOF
@@ -116,7 +123,7 @@ EOF
 uninstall() {
   [ -f "$INFO" ] || die "未发现本脚本的安装记录"
   service remove
-  rm -f "$BIN" $INFO
+  rm -f "$BIN" $INFO $CONF
   echo "已彻底卸载（CF 上的解析和规则请手动删除）"
 }
 

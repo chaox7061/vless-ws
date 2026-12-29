@@ -1,5 +1,6 @@
 // vless-ws.c — 纯 C 原型: VLESS(明文) over WebSocket 服务端, TCP 转发
-// 用法: ./vless-ws <port> <uuid> <path>   例: ./vless-ws 18080 <uuid> /abc123
+// 用法: ./vless-ws -c <conf>   或   ./vless-ws <port> <uuid> <path>
+// conf 三行: port=18080 / uuid=<uuid> / path=/abc123 (# 注释)
 // 无 Encryption / Vision / UDP / TLS。仅原型验证体积与内存, 勿直接公网裸奔。
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
@@ -255,24 +256,40 @@ static void handle(int c){
 static void on_chld(int sig){ (void)sig; }
 
 int main(int argc,char**argv){
-  if(argc!=4){ fprintf(stderr,"用法: %s <port> <uuid> <path>\n",argv[0]); return 1; }
-  if(parse_uuid(argv[2],g_uuid)){ fprintf(stderr,"uuid 格式不对\n"); return 1; }
-  snprintf(g_path,sizeof g_path,"%s",argv[3]);
+  char port_s[16]="",uuid_s[64]="";
+  if(argc==3&&!strcmp(argv[1],"-c")){
+    FILE*f=fopen(argv[2],"r"); if(!f){ perror("open conf"); return 1; }
+    char line[256];
+    while(fgets(line,sizeof line,f)){
+      char*k=strtok(line,"= \t\r\n"),*v=strtok(NULL," \t\r\n");
+      if(!k||!v||k[0]=='#') continue;
+      if(!strcmp(k,"port")) snprintf(port_s,sizeof port_s,"%s",v);
+      else if(!strcmp(k,"uuid")) snprintf(uuid_s,sizeof uuid_s,"%s",v);
+      else if(!strcmp(k,"path")) snprintf(g_path,sizeof g_path,"%s",v);
+    }
+    fclose(f);
+    if(!port_s[0]||!uuid_s[0]||!g_path[0]){ fprintf(stderr,"conf 缺 port/uuid/path\n"); return 1; }
+  }else if(argc==4){
+    snprintf(port_s,sizeof port_s,"%s",argv[1]);
+    snprintf(uuid_s,sizeof uuid_s,"%s",argv[2]);
+    snprintf(g_path,sizeof g_path,"%s",argv[3]);
+  }else{ fprintf(stderr,"用法: %s -c <conf> | <port> <uuid> <path>\n",argv[0]); return 1; }
+  if(parse_uuid(uuid_s,g_uuid)){ fprintf(stderr,"uuid 格式不对\n"); return 1; }
   signal(SIGPIPE,SIG_IGN);
   struct sigaction sa={.sa_handler=on_chld}; sigaction(SIGCHLD,&sa,NULL); // 打断 accept/poll
   int on=1,off=0,s=socket(AF_INET6,SOCK_STREAM,0);
   if(s>=0){                                          // 双栈优先, 无 IPv6 的灵车落回 IPv4
     setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);
     setsockopt(s,IPPROTO_IPV6,IPV6_V6ONLY,&off,sizeof off);
-    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(atoi(argv[1]))};
+    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(atoi(port_s))};
     if(bind(s,(struct sockaddr*)&addr,sizeof addr)){ close(s); s=-1; } }
   if(s<0){
     s=socket(AF_INET,SOCK_STREAM,0);
     if(s>=0){ setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);
-      struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(atoi(argv[1]))};
+      struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(atoi(port_s))};
       if(bind(s,(struct sockaddr*)&addr,sizeof addr)){ close(s); s=-1; } } }
   if(s<0||listen(s,128)){ perror("bind/listen"); return 1; }
-  printf("vless-ws listening :%s path %s\n",argv[1],g_path); fflush(stdout);
+  printf("vless-ws listening :%s\n",port_s); fflush(stdout);
   int live=0;
   for(;;){
     while(waitpid(-1,NULL,WNOHANG)>0) live--;
