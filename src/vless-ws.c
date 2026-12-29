@@ -331,6 +331,17 @@ static int dial_next(conn_t*k){
     k->ai=k->ai->ai_next; }
   return -1; }
 
+// Xray "?ed=N": 首包以 base64url 放在 Sec-WebSocket-Protocol 头里; 返回长度, -1=非法
+static int b64_early(const char*s,uint8_t*out,size_t cap){
+  size_t n=0; uint32_t acc=0; int bits=0;
+  for(;*s&&*s!='=';s++){ int v;
+    if(*s>='A'&&*s<='Z') v=*s-'A'; else if(*s>='a'&&*s<='z') v=*s-'a'+26;
+    else if(*s>='0'&&*s<='9') v=*s-'0'+52; else if(*s=='-') v=62;
+    else if(*s=='_') v=63; else return -1;
+    acc=(acc<<6)|v; bits+=6;
+    if(bits>=8){ bits-=8; if(n>=cap) return -1; out[n++]=acc>>bits; } }
+  return n; }
+
 static int hs_done(conn_t*k){                    // 请求头齐了: 校验并回 101
   char*end=strstr(k->req,"\r\n\r\n"); if(!end) return 0;
   size_t hlen=end+4-k->req, extra=k->req_n-hlen;
@@ -338,9 +349,11 @@ static int hs_done(conn_t*k){                    // 请求头齐了: 校验并�
   memcpy(k->in,k->req+hlen,extra); k->in_n=extra; end[2]=0;
   char method[16],path[512];
   if(sscanf(k->req,"%15s %511s",method,path)!=2) return -1;
-  char*key=NULL;
-  for(char*line=strtok(k->req,"\r\n");line;line=strtok(NULL,"\r\n"))
+  char*key=NULL,*proto=NULL;
+  for(char*line=strtok(k->req,"\r\n");line;line=strtok(NULL,"\r\n")){
     if(!strncasecmp(line,"Sec-WebSocket-Key:",18)){ key=line+18; while(*key==' ')key++; }
+    else if(!strncasecmp(line,"Sec-WebSocket-Protocol:",23)){ proto=line+23; while(*proto==' ')proto++; } }
+  path[strcspn(path,"?")]=0;
   if(key&&strlen(key)>200){
     const char*r="HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     queue_raw(k,r,strlen(r)); k->stage=ST_DRAIN; k->drain_end=now()+2; return 1; }
@@ -350,11 +363,18 @@ static int hs_done(conn_t*k){                    // 请求头齐了: 校验并�
   char combo[256]; snprintf(combo,sizeof combo,"%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11",key);
   uint8_t digest[20]; sha1((uint8_t*)combo,strlen(combo),digest);
   char accept[64]; b64(digest,20,accept);
-  char resp[512];
+  int early=0;
+  if(proto){ early=b64_early(proto,g_enc?k->mid:k->up,BUFSZ);
+    if(early<0){ early=0; proto=NULL; } }
+  if(g_enc) k->mid_n=early; else k->up_n=early;
+  char resp[256];
   int rl=snprintf(resp,sizeof resp,
     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-    "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",accept);
+    "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n",accept);
   if(queue_raw(k,resp,rl)) return -1;
+  if(proto&&(queue_raw(k,"Sec-WebSocket-Protocol: ",24)||queue_raw(k,proto,strlen(proto))||
+             queue_raw(k,"\r\n",2))) return -1;
+  if(queue_raw(k,"\r\n",2)) return -1;
   k->stage=g_enc?ST_ENC:ST_VLESS; return 1; }
 
 static int vless_done(conn_t*k){                 // 解析 VLESS 头(up 已备好), 发起连接
