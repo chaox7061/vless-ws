@@ -1,9 +1,8 @@
-// vless-ws.c v4 — 纯 C: VLESS over WebSocket 服务端, 单进程 poll; 可选 VLESS Encryption
-// conf 增加 enc_key=<base64url 32字节 X25519 私钥> 即启用 Encryption(native/1rtt)
+// vless-ws.c v5 — 纯 C: VLESS+WebSocket(置于 CDN/反代之后) 服务端, 单进程 poll + DNS 线程
+// 编译: cc -O2 -pthread -o vless-ws vless-ws-v5.c
+// 支持: TCP, ed= early data, 可选 VLESS Encryption(native/1rtt)。不支持: UDP / Vision / TLS / Mux
+// conf: port= / uuid= / path= / enc_key=(可选) / allow_private=1(可选, 放行内网与回环目标)
 // ./vless-ws genkey 生成密钥对
-// 用法: ./vless-ws -c <conf>   或   ./vless-ws <port> <uuid> <path>
-// conf 三行: port=18080 / uuid=<uuid> / path=/abc123 (# 注释)
-// 无 Encryption / Vision / UDP / TLS。仅原型验证体积与内存, 勿直接公网裸奔。
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -12,6 +11,8 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -69,7 +70,7 @@ void mlkem768_encaps(const uint8_t[1184],const uint8_t[32],uint8_t[1088],uint8_t
 
 // ---------- 参数 ----------
 #define BUFSZ       16384
-#define MAX_CONN    256     // 最大并发连接
+#define MAX_CONN    512     // 最大并发连接
 #define HS_TIMEOUT  30      // 握手+解析+连接 总时限(秒)
 #define CONN_MS     5000    // 单个地址 connect 时限
 #define PING_SEC    30      // 下行静默多久发一次 ping
@@ -88,9 +89,13 @@ static int nonblock(int fd){ int f=fcntl(fd,F_GETFL,0); return f<0?-1:fcntl(fd,F
 static int again(void){ return errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR; }
 
 // ---------- 连接状态与 WS 解帧 ----------
-enum { ST_HS, ST_ENC, ST_VLESS, ST_CONN, ST_RELAY, ST_DRAIN };
+#define DNS_SEC     10      // DNS 解析时限
+#define MAX_DNS     64      // 并发解析线程上限
+struct dnsjob;
+enum { ST_HS, ST_ENC, ST_VLESS, ST_DNS, ST_CONN, ST_RELAY, ST_DRAIN };
 typedef struct conn {
-  int c,t,stage,ceof,teof,fin;
+  int c,t,stage,ceof,teof,fin,wdead,shut;
+  struct dnsjob *job;
   char req[8192]; size_t req_n;
   uint8_t in[BUFSZ];      size_t in_n;
   uint8_t up[BUFSZ];      size_t up_n,up_off;
@@ -128,9 +133,10 @@ static int parse(conn_t*k,uint8_t*dst,size_t*dst_n){
     const uint8_t*h=k->in+p;
     int op=h[0]&0x0f, masked=h[1]&0x80; uint64_t len=h[1]&0x7f;
     size_t ext=len==126?2:len==127?8:0, hl=2+ext+(masked?4:0);
+    if(!masked){ rc=-1; break; }                  // 客户端帧必须带掩码
     if(av<hl) break;
     if(ext){ len=0; for(size_t i=0;i<ext;i++) len=(len<<8)|h[2+i]; }
-    uint8_t mask[4]={0}; if(masked) memcpy(mask,h+2+ext,4);
+    uint8_t mask[4]; memcpy(mask,h+2+ext,4);
     if(op>=8){                                    // 控制帧
       if(len>125||op==8){ rc=-1; break; }
       if(av<hl+len) break;
@@ -168,24 +174,25 @@ static int queue_raw(conn_t*k,const void*d,size_t len){
   if(k->out_n+len>sizeof k->out) return -1;
   memcpy(k->out+k->out_n,d,len); k->out_n+=len; return 0; }
 
+struct dnsjob { conn_t*k; char host[256],port[8]; struct addrinfo*res; int rc; };
 static void conn_free(conn_t*k){
   if(k->c>=0) close(k->c);
   if(k->t>=0) close(k->t);
   if(k->res) freeaddrinfo(k->res);
+  if(k->job) k->job->k=NULL;
   conn_t**p=&g_conns; while(*p&&*p!=k) p=&(*p)->next;
   if(*p) *p=k->next;
   free(k); g_live--; }
 
 // ---------- VLESS Encryption (native / 1-RTT, 服务端 X25519 长期密钥) ----------
 static int g_enc; static uint8_t g_enc_priv[32];
+static int g_rnd=-1;
 static void rand_bytes(uint8_t*p,size_t n){
-  static int fd=-1;
-  if(fd<0){ fd=open("/dev/urandom",O_RDONLY); if(fd<0){ fprintf(stderr,"urandom 失败\n"); exit(1); } }
-  size_t got=0;
-  while(got<n){ ssize_t r=read(fd,p+got,n-got);
-    if(r<0&&again()) continue;
+  if(g_rnd<0) g_rnd=open("/dev/urandom",O_RDONLY);
+  while(n){ ssize_t r=g_rnd<0?-1:read(g_rnd,p,n);
+    if(r<0&&errno==EINTR) continue;
     if(r<=0){ fprintf(stderr,"urandom 失败\n"); exit(1); }
-    got+=r; } }
+    p+=r; n-=r; } }
 static void nonce12(uint8_t nonce[12],uint64_t ctr){
   memset(nonce,0,12);
   for(int i=0;i<8;i++) nonce[11-i]=(ctr>>(8*i))&0xff; }
@@ -240,7 +247,7 @@ static int enc_handshake(conn_t*k){
       k->hs_step=1; continue; }
     if(k->hs_step==1){
       if(k->hs_n<k->pad_need) return 0;
-      uint8_t pfs_pub[2048];
+      uint8_t pfs_pub[2048];   // 必须容得下 pad_need-16
       if(aead_open_ctr(k,k->nfs_key,&k->nfs_ctr,NULL,0,k->hsbuf,k->pad_need,pfs_pub))
         return -1;
       memmove(k->hsbuf,k->hsbuf+k->pad_need,k->hs_n-k->pad_need);
@@ -282,13 +289,13 @@ static int enc_handshake(conn_t*k){
       if(aead_open_ctr(k,k->nfs_key,&k->nfs_ctr,NULL,0,k->hsbuf,18,lenb))
         return -1;
       k->pad_need=(lenb[0]<<8)|lenb[1];
-      if(k->pad_need>8000) return -1;
+      if(k->pad_need>8000||(k->pad_need&&k->pad_need<17)) return -1;
       memmove(k->hsbuf,k->hsbuf+18,k->hs_n-18); k->hs_n-=18;
       k->hs_step=3; continue; }
     if(k->hs_step==3){
       if(k->hs_n<k->pad_need) return 0;
       uint8_t scratch[8000];
-      if(k->pad_need>=16&&
+      if(k->pad_need&&
          aead_open_ctr(k,k->nfs_key,&k->nfs_ctr,NULL,0,k->hsbuf,k->pad_need,scratch))
         return -1;
       memmove(k->hsbuf,k->hsbuf+k->pad_need,k->hs_n-k->pad_need);
@@ -309,7 +316,7 @@ static int enc_records(conn_t*k){
     if(k->mid_n<5) return 0;
     if(k->mid[0]!=23||k->mid[1]!=3||k->mid[2]!=3) return -1;
     size_t l=(k->mid[3]<<8)|k->mid[4];
-    if(l<17||l>BUFSZ-5) return -1;
+    if(l<17||l>sizeof k->mid-5) return -1;   // 超过缓冲会永久卡死
     if(k->mid_n<5+l) return 0;
     if(k->up_n+(l-16)>BUFSZ) return 0;      // up 满, 等排空
     if(aead_open_ctr(k,k->peer_key,&k->peer_ctr,k->mid,5,k->mid+5,l,k->up+k->up_n))
@@ -319,17 +326,73 @@ static int enc_records(conn_t*k){
   }
 }
 
+static int g_allow_priv;
+static int blocked4(uint32_t a){
+  return (a>>24)==0||(a>>24)==10||(a>>24)==127||(a>>22)==(0x64400000u>>22)||
+         (a>>16)==0xa9fe||(a>>20)==0xac1||(a>>16)==0xc0a8||(a>>28)>=14; }
+static int blocked(const struct sockaddr*sa){
+  if(g_allow_priv) return 0;
+  if(sa->sa_family==AF_INET)
+    return blocked4(ntohl(((const struct sockaddr_in*)sa)->sin_addr.s_addr));
+  const uint8_t*a=((const struct sockaddr_in6*)sa)->sin6_addr.s6_addr;
+  static const uint8_t z[12]={0},m[12]={0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+  if(!memcmp(a,m,12)) return blocked4((uint32_t)a[12]<<24|a[13]<<16|a[14]<<8|a[15]);
+  if(!memcmp(a,z,12)) return 1;                  // ::, ::1, 兼容地址
+  return (a[0]&0xfe)==0xfc||(a[0]==0xfe&&(a[1]&0xc0)==0x80)||a[0]==0xff; }
+static void nodelay(int fd){ int on=1; setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&on,sizeof on); }
 // 尝试连接下一个地址; 返回 1=已连上 0=进行中 -1=全部失败
 static int dial_next(conn_t*k){
-  while(k->ai){
+  for(;k->ai;k->ai=k->ai->ai_next){
+    if(blocked(k->ai->ai_addr)) continue;
     int t=socket(k->ai->ai_family,SOCK_STREAM,0);
-    if(t>=0&&!nonblock(t)){
+    if(t<0) continue;
+    if(!nonblock(t)){
+      nodelay(t);
       if(!connect(t,k->ai->ai_addr,k->ai->ai_addrlen)){ k->t=t; return 1; }
       if(errno==EINPROGRESS){ k->t=t; k->deadline=now()+CONN_MS/1000; return 0; }
     }
-    if(t>=0) close(t);
-    k->ai=k->ai->ai_next; }
+    close(t); }
   return -1; }
+static void relay_start(conn_t*k){
+  k->stage=ST_RELAY; queue_plain(k,(const uint8_t*)"\0\0",2); k->last=k->sent=now(); }
+static int dial_start(conn_t*k){
+  k->ai=k->res;
+  int r=dial_next(k); if(r<0) return -1;
+  if(r) relay_start(k); else k->stage=ST_CONN;
+  return 0; }
+
+// getaddrinfo 会阻塞, 放到分离线程, 结果指针经管道交回主循环
+static int g_dnsfd[2],g_dns_live;
+static void*dns_thread(void*arg){
+  struct dnsjob*j=arg;
+  struct addrinfo hints={.ai_socktype=SOCK_STREAM};
+  j->rc=getaddrinfo(j->host,j->port,&hints,&j->res);
+  while(write(g_dnsfd[1],&j,sizeof j)<0&&errno==EINTR){}
+  return NULL; }
+static void dns_done(void){
+  struct dnsjob*j;
+  while(read(g_dnsfd[0],&j,sizeof j)==sizeof j){
+    conn_t*k=j->k; g_dns_live--;
+    if(k){ k->job=NULL;
+      if(k->stage==ST_DNS&&!j->rc){ k->res=j->res; j->res=NULL; j->rc=1;
+        if(dial_start(k)<0){ k->stage=ST_DRAIN; k->drain_end=now(); } }
+      else if(k->stage==ST_DNS){ k->stage=ST_DRAIN; k->drain_end=now(); } }
+    if(!j->rc&&j->res) freeaddrinfo(j->res);
+    free(j); } }
+static int resolve(conn_t*k,const char*host,int port){
+  struct addrinfo hints={.ai_socktype=SOCK_STREAM,.ai_flags=AI_NUMERICHOST};
+  char ps[8]; snprintf(ps,sizeof ps,"%d",port);
+  if(!getaddrinfo(host,ps,&hints,&k->res)) return dial_start(k);   // IP 直连不开线程
+  k->res=NULL;
+  if(g_dns_live>=MAX_DNS) return -1;
+  struct dnsjob*j=calloc(1,sizeof *j); if(!j) return -1;
+  j->k=k; snprintf(j->host,sizeof j->host,"%s",host); memcpy(j->port,ps,sizeof ps);
+  pthread_t th; pthread_attr_t at; pthread_attr_init(&at);
+  pthread_attr_setdetachstate(&at,PTHREAD_CREATE_DETACHED);
+  int e=pthread_create(&th,&at,dns_thread,j); pthread_attr_destroy(&at);
+  if(e){ free(j); return -1; }
+  g_dns_live++; k->job=j; k->stage=ST_DNS; k->deadline=now()+DNS_SEC;
+  return 0; }
 
 // Xray "?ed=N": 首包以 base64url 放在 Sec-WebSocket-Protocol 头里; 返回长度, -1=非法
 static int b64_early(const char*s,uint8_t*out,size_t cap){
@@ -350,7 +413,8 @@ static int hs_done(conn_t*k){                    // 请求头齐了: 校验并�
   char method[16],path[512];
   if(sscanf(k->req,"%15s %511s",method,path)!=2) return -1;
   char*key=NULL,*proto=NULL;
-  for(char*line=strtok(k->req,"\r\n");line;line=strtok(NULL,"\r\n")){
+  for(char*line=strtok(k->req,"\r\n");line;line=strtok(NULL,"\r\n"))
+    {
     if(!strncasecmp(line,"Sec-WebSocket-Key:",18)){ key=line+18; while(*key==' ')key++; }
     else if(!strncasecmp(line,"Sec-WebSocket-Protocol:",23)){ proto=line+23; while(*proto==' ')proto++; } }
   path[strcspn(path,"?")]=0;
@@ -382,15 +446,17 @@ static int vless_done(conn_t*k){                 // 解析 VLESS 头(up 已备�
   int h=vless_hdr(k->up,k->up_n,g_uuid,host,&port);
   if(h<=0) return h;
   k->up_off=h; if(k->up_off==k->up_n) k->up_off=k->up_n=0;
-  struct addrinfo hints={.ai_socktype=SOCK_STREAM}; char ps[8];
-  snprintf(ps,sizeof ps,"%d",port);
-  if(getaddrinfo(host,ps,&hints,&k->res)) return -1;   // DNS 同步解析(通常本地缓存/很快)
-  k->ai=k->res;
-  int r=dial_next(k);
-  if(r<0) return -1;
-  k->stage=r?ST_RELAY:ST_CONN;
-  if(r){ queue_plain(k,(const uint8_t*)"\0\0",2); k->last=k->sent=now(); }
+  if(resolve(k,host,port)) return -1;
   return 1; }
+
+// in -> (mid ->) up, 直到没有进展; 返回 -1 关闭
+static int pump(conn_t*k){
+  for(;;){
+    size_t a=k->in_n,b=k->mid_n,c=k->up_n;
+    if(parse(k,g_enc?k->mid:k->up,g_enc?&k->mid_n:&k->up_n)) k->ceof=1;
+    if(g_enc&&enc_records(k)<0) return -1;
+    if(k->wdead) k->up_n=k->up_off=0;             // 目标已不收, 丢弃上行
+    if(a==k->in_n&&b==k->mid_n&&c==k->up_n) return 0; } }
 
 // 每条连接的周期检查; 返回 -1 表示关闭
 static int conn_tick(conn_t*k){
@@ -403,26 +469,30 @@ static int conn_tick(conn_t*k){
     if(k->stage==ST_VLESS){
       if(g_enc&&enc_records(k)<0) return -1;
       if(vless_done(k)<0) return -1; }
-    if(k->ceof&&k->stage!=ST_RELAY&&k->stage!=ST_CONN) return -1;
+    if(k->ceof&&(k->stage==ST_ENC||k->stage==ST_VLESS)) return -1;
     return 0; }
+  if(k->stage==ST_DNS) return tm>k->deadline?-1:0;
   if(k->stage==ST_CONN){
     if(tm>k->deadline){ close(k->t); k->t=-1; k->ai=k->ai->ai_next;
       int r=dial_next(k); if(r<0) return -1;
-      if(r){ k->stage=ST_RELAY; queue_plain(k,(const uint8_t*)"\0\0",2); k->last=k->sent=tm; } }
+      if(r) relay_start(k); }
     return 0; }
-  if(k->stage==ST_DRAIN) return (k->out_off>=k->out_n&&tm>k->drain_end)?-1:0;
+  if(k->stage==ST_DRAIN)   // 第二个条件: 对端不读时也必须回收
+    return ((k->out_off>=k->out_n&&tm>k->drain_end)||tm>k->drain_end+LINGER_SEC)?-1:0;
   // ST_RELAY
-  if(!k->ceof&&parse(k,g_enc?k->mid:k->up,g_enc?&k->mid_n:&k->up_n)) k->ceof=1;
-  if(g_enc&&enc_records(k)<0) k->ceof=1;
+  if(pump(k)) return -1;
   out_compact(k);
-  if(k->teof&&!k->fin&&!k->out_n){ uint8_t code[2]={0x03,0xe8}; queue_ctl(k,8,code,2); k->fin=1; }
-  if(k->fin&&!k->out_n){ shutdown(k->c,SHUT_WR); k->stage=ST_DRAIN; k->drain_end=tm+2; return 0; }
-  if(k->ceof==1&&k->up_off>=k->up_n){ if(k->t>=0)shutdown(k->t,SHUT_WR); k->ceof=2; }
-  if(k->ceof&&k->teof&&!k->out_n){ shutdown(k->c,SHUT_WR);
-    k->stage=ST_DRAIN; k->drain_end=tm+2; return 0; }
-  if(k->ceof&&k->teof&&!k->closing) k->closing=tm;
-  if(k->closing?tm-k->closing>=LINGER_SEC:tm-k->last>=IDLE_SEC) return -1;
-  if(!k->closing&&!k->out_n&&tm-k->sent>=PING_SEC){ queue_ctl(k,9,NULL,0); k->sent=tm; }
+  int up_done=k->up_off>=k->up_n;
+  if((k->ceof||k->teof)&&!k->closing) k->closing=tm;
+  if(k->closing){
+    if(up_done&&!k->shut){ shutdown(k->t,SHUT_WR); k->shut=1; }
+    if(!k->out_n&&(up_done||tm-k->closing>=LINGER_SEC)){
+      if(!k->fin){ uint8_t code[2]={0x03,0xe8}; queue_ctl(k,8,code,2); k->fin=1; }
+      else { shutdown(k->c,SHUT_WR); k->stage=ST_DRAIN; k->drain_end=tm+2; }
+      return 0; }
+    return tm-k->closing>=LINGER_SEC?-1:0; }
+  if(tm-k->last>=IDLE_SEC) return -1;
+  if(!k->out_n&&tm-k->sent>=PING_SEC){ queue_ctl(k,9,NULL,0); k->sent=tm; }
   return 0; }
 
 static void on_client_read(conn_t*k){
@@ -435,6 +505,7 @@ static void on_client_read(conn_t*k){
   if(k->stage==ST_DRAIN){ uint8_t buf[4096];
     if(read(k->c,buf,sizeof buf)<=0&&!again()) k->drain_end=0;
     return; }
+  if(k->ceof||k->in_n==sizeof k->in) return;    // 长度 0 的 read 会被误判为 EOF
   ssize_t r=read(k->c,k->in+k->in_n,sizeof k->in-k->in_n);
   if(r>0){ k->in_n+=r;
     if(k->stage==ST_RELAY&&(k->left||(k->in[0]&0x0f)<8)) k->last=now(); } // pong 不算活跃
@@ -455,14 +526,13 @@ static void on_target(conn_t*k,int revents){
       int r=dial_next(k);
       if(r<0){ k->stage=ST_DRAIN; k->drain_end=now(); return; }
       if(!r) return; }
-    k->stage=ST_RELAY; queue_plain(k,(const uint8_t*)"\0\0",2);
-    k->last=k->sent=now(); return; }
+    relay_start(k); return; }
   if(revents&POLLOUT){
     ssize_t r=write(k->t,k->up+k->up_off,k->up_n-k->up_off);
     if(r>0){ k->up_off+=r; k->last=now(); }
-    else if(!again()){ k->up_off=k->up_n; k->teof=1; }
-    if(k->up_off>=k->up_n) k->up_off=k->up_n=0;
-    if(k->teof) return; }
+    else if(r<0&&!again()){ k->wdead=1; k->up_off=k->up_n; }  // 仍需读完下行
+    if(k->up_off>=k->up_n) k->up_off=k->up_n=0; }
+  if(k->teof) return;
   if(!(revents&(POLLIN|POLLHUP|POLLERR))) return;
   out_compact(k);
   if(k->out_n) return;
@@ -519,6 +589,7 @@ int main(int argc,char**argv){
       if(!strcmp(k,"port")) snprintf(port_s,sizeof port_s,"%s",v);
       else if(!strcmp(k,"uuid")) snprintf(uuid_s,sizeof uuid_s,"%s",v);
       else if(!strcmp(k,"path")) snprintf(g_path,sizeof g_path,"%s",v);
+      else if(!strcmp(k,"allow_private")) g_allow_priv=atoi(v);
       else if(!strcmp(k,"enc_key")) snprintf(enc_s,sizeof enc_s,"%s",v);
     }
     fclose(f);
@@ -529,30 +600,34 @@ int main(int argc,char**argv){
     snprintf(g_path,sizeof g_path,"%s",argv[3]);
   }else{ fprintf(stderr,"用法: %s -c <conf> | <port> <uuid> <path>\n",argv[0]); return 1; }
   if(parse_uuid(uuid_s,g_uuid)){ fprintf(stderr,"uuid 格式不对\n"); return 1; }
-  int port=atoi(port_s);
-  if(port<1||port>65535){ fprintf(stderr,"port 非法\n"); return 1; }
   if(enc_s[0]){
     if(b64url_decode(enc_s,g_enc_priv,32)){ fprintf(stderr,"enc_key 格式不对\n"); return 1; }
     g_enc=1; }
+  if(g_path[0]!='/'){ fprintf(stderr,"path 必须以 / 开头\n"); return 1; }
+  if(atoi(port_s)<1||atoi(port_s)>65535){ fprintf(stderr,"port 无效\n"); return 1; }
   signal(SIGPIPE,SIG_IGN);
+  if(pipe(g_dnsfd)||nonblock(g_dnsfd[0])){ perror("pipe"); return 1; }
+  if(g_enc){ uint8_t x; rand_bytes(&x,1); }
   int on=1,off=0,s=socket(AF_INET6,SOCK_STREAM,0);
   if(s>=0){
     setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);
     setsockopt(s,IPPROTO_IPV6,IPV6_V6ONLY,&off,sizeof off);
-    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(port)};
+    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(atoi(port_s))};
     if(bind(s,(struct sockaddr*)&addr,sizeof addr)){ close(s); s=-1; } }
   if(s<0){
     s=socket(AF_INET,SOCK_STREAM,0);
     if(s>=0){ setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);
-      struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(port)};
+      struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(atoi(port_s))};
       if(bind(s,(struct sockaddr*)&addr,sizeof addr)){ close(s); s=-1; } } }
-  if(s<0||listen(s,128)||nonblock(s)){ perror("bind/listen"); return 1; }
+  if(s<0||listen(s,512)||nonblock(s)){ perror("bind/listen"); return 1; }
   printf("vless-ws listening :%s (single process%s)\n",port_s,g_enc?", encryption":""); fflush(stdout);
 
+  time_t accept_pause=0;
   for(;;){
-    struct pollfd pf[1+2*MAX_CONN]; conn_t*owner[1+2*MAX_CONN]; int is_tgt[1+2*MAX_CONN];
+    struct pollfd pf[2+2*MAX_CONN]; conn_t*owner[2+2*MAX_CONN]; int is_tgt[2+2*MAX_CONN];
     int n=0;
-    pf[n]=(struct pollfd){s,POLLIN,0}; owner[n]=NULL; is_tgt[n]=0; n++;
+    pf[n]=(struct pollfd){s,now()>=accept_pause?POLLIN:0,0}; owner[n]=NULL; is_tgt[n]=0; n++;
+    pf[n]=(struct pollfd){g_dnsfd[0],POLLIN,0}; owner[n]=NULL; is_tgt[n]=0; n++;
     for(conn_t*k=g_conns;k;k=k->next){
       short ev=0;
       if(k->stage==ST_HS||k->stage==ST_DRAIN) ev|=POLLIN;
@@ -575,13 +650,13 @@ int main(int argc,char**argv){
           if(g_live>=MAX_CONN||nonblock(c)){ close(c); continue; }
           conn_t*k=calloc(1,sizeof *k);
           if(!k){ close(c); continue; }
-          k->c=c; k->t=-1; k->stage=ST_HS; k->deadline=now()+HS_TIMEOUT;
-          k->next=g_conns; g_conns=k; g_live++; } }
-      for(int i=1;i<n;i++){
+          nodelay(c); k->c=c; k->t=-1; k->stage=ST_HS; k->deadline=now()+HS_TIMEOUT;
+          k->next=g_conns; g_conns=k; g_live++; }
+        if(c<0&&!again()&&errno!=ECONNABORTED) accept_pause=now()+1; }   // EMFILE 时避免空转
+      if(pf[1].revents) dns_done();
+      for(int i=2;i<n;i++){
         if(!pf[i].revents) continue;
         conn_t*k=owner[i];
-        // 连接可能已在本轮被释放: 确认仍在链表中
-        conn_t*q=g_conns; while(q&&q!=k) q=q->next; if(!q) continue;
         if(is_tgt[i]) on_target(k,pf[i].revents);
         else{
           if(pf[i].revents&(POLLIN|POLLHUP|POLLERR)) on_client_read(k);
@@ -630,7 +705,7 @@ static void keccak(const uint8_t*in,size_t len,int rate,uint8_t suffix,uint8_t*o
   for(int i=0;i<rate;i++) s[i/8]^=(uint64_t)block[i]<<((i%8)*8);
   keccak_f(s);
   while(outlen){
-    size_t n=outlen<(size_t)rate?outlen:rate;
+    size_t n=outlen<(size_t)rate?outlen:(size_t)rate;
     for(size_t i=0;i<n;i++) out[i]=(s[i/8]>>((i%8)*8))&0xff;
     out+=n; outlen-=n;
     if(outlen) keccak_f(s);
@@ -761,13 +836,15 @@ static void fe_add(fe h,const fe f,const fe g){
   for(int i=0;i<8;i++){ c+=(uint64_t)f[i]+g[i]; h[i]=(uint32_t)c; c>>=32; }
   if(c){ // 2^256 = 38 (mod p)
     uint64_t v=(uint64_t)h[0]+38*c; h[0]=(uint32_t)v; c=v>>32;
-    for(int i=1;i<8&&c;i++){ v=(uint64_t)h[i]+c; h[i]=(uint32_t)v; c=v>>32; } } }
+    for(int i=1;i<8&&c;i++){ v=(uint64_t)h[i]+c; h[i]=(uint32_t)v; c=v>>32; }
+    if(c) h[0]+=38; } }
 static void fe_sub(fe h,const fe f,const fe g){
   int64_t c=0;
   for(int i=0;i<8;i++){ c+=(int64_t)f[i]-g[i]; h[i]=(uint32_t)c; c>>=32; }
   if(c){ // 借位: 结果加 2^256, mod p 等价减 38
     int64_t v=(int64_t)h[0]+38*c; h[0]=(uint32_t)v; c=v>>32;
-    for(int i=1;i<8&&c;i++){ v=(int64_t)h[i]+c; h[i]=(uint32_t)v; c=v>>32; } } }
+    for(int i=1;i<8&&c;i++){ v=(int64_t)h[i]+c; h[i]=(uint32_t)v; c=v>>32; }
+    if(c) h[0]-=38; } }
 // 约减: 输入 16 肢(每肢<2^32 的乘积和用 128 位累加), 输出 8 肢 < 2^256
 static void fe_reduce(fe h,const unsigned __int128 t[16]){
   unsigned __int128 s[16];
@@ -1057,32 +1134,40 @@ static void aes256_block(const uint8_t rk[240],const uint8_t in[16],uint8_t out[
     s[c*4+r]=t[((c+r)%4)*4+r];
   for(int i=0;i<16;i++) out[i]=s[i]^rk[224+i];
 }
-// GHASH: GF(2^128), 约定位序
-static void ghash_mul(uint8_t x[16],const uint8_t h[16]){
-  uint8_t z[16]={0},v[16]; memcpy(v,h,16);
-  for(int i=0;i<16;i++) for(int j=7;j>=0;j--){
-    if((x[i]>>j)&1) for(int k=0;k<16;k++) z[k]^=v[k];
-    int lsb=v[15]&1;
-    for(int k=15;k>0;k--) v[k]=(v[k]>>1)|((v[k-1]&1)<<7);
-    v[0]>>=1;
-    if(lsb) v[0]^=0xe1; }
-  memcpy(x,z,16);
-}
+// GHASH: GF(2^128), 4-bit 查表(比逐位实现快一个数量级)
+typedef struct { uint64_t hi[16],lo[16]; } gkey;
+static uint64_t be64(const uint8_t*p){ uint64_t v=0; for(int i=0;i<8;i++) v=v<<8|p[i]; return v; }
+static void gkey_init(gkey*g,const uint8_t h[16]){
+  uint64_t vh=be64(h),vl=be64(h+8);
+  g->hi[0]=g->lo[0]=0; g->hi[8]=vh; g->lo[8]=vl;
+  for(int i=4;i;i>>=1){ uint64_t r=(vl&1)*0xe100000000000000ULL;
+    vl=vh<<63|vl>>1; vh=(vh>>1)^r; g->hi[i]=vh; g->lo[i]=vl; }
+  for(int i=2;i<16;i<<=1) for(int j=1;j<i;j++){
+    g->hi[i+j]=g->hi[i]^g->hi[j]; g->lo[i+j]=g->lo[i]^g->lo[j]; } }
+static void ghash_mul(uint8_t x[16],const gkey*g){
+  static const uint16_t R4[16]={0x0000,0x1c20,0x3840,0x2460,0x7080,0x6ca0,0x48c0,0x54e0,
+                                0xe100,0xfd20,0xd940,0xc560,0x9180,0x8da0,0xa9c0,0xb5e0};
+  uint64_t zh=0,zl=0;
+  for(int i=31;i>=0;i--){
+    int n=(i&1)?x[i/2]&15:x[i/2]>>4;
+    if(i!=31){ int r=zl&15; zl=zh<<60|zl>>4; zh=(zh>>4)^((uint64_t)R4[r]<<48); }
+    zh^=g->hi[n]; zl^=g->lo[n]; }
+  for(int i=0;i<8;i++){ x[i]=zh>>(56-8*i); x[8+i]=zl>>(56-8*i); } }
 static void ghash(const uint8_t h[16],const uint8_t*aad,size_t aadlen,
                   const uint8_t*ct,size_t ctlen,uint8_t out[16]){
-  uint8_t y[16]={0};
+  uint8_t y[16]={0}; gkey g; gkey_init(&g,h);
   const uint8_t*parts[2]={aad,ct}; size_t lens[2]={aadlen,ctlen};
   for(int part=0;part<2;part++){
     const uint8_t*p=parts[part]; size_t len=lens[part];
     while(len){
       size_t n=len<16?len:16;
       for(size_t i=0;i<n;i++) y[i]^=p[i];
-      ghash_mul(y,h); p+=n; len-=n; } }
+      ghash_mul(y,&g); p+=n; len-=n; } }
   uint8_t lensb[16]={0};
   uint64_t ab=(uint64_t)aadlen*8,cb=(uint64_t)ctlen*8;
   for(int i=0;i<8;i++){ lensb[7-i]=(ab>>(8*i))&0xff; lensb[15-i]=(cb>>(8*i))&0xff; }
   for(int i=0;i<16;i++) y[i]^=lensb[i];
-  ghash_mul(y,h);
+  ghash_mul(y,&g);
   memcpy(out,y,16);
 }
 static void aesgcm_crypt(const uint8_t rk[240],const uint8_t nonce[12],
