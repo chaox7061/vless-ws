@@ -179,9 +179,13 @@ static void conn_free(conn_t*k){
 // ---------- VLESS Encryption (native / 1-RTT, 服务端 X25519 长期密钥) ----------
 static int g_enc; static uint8_t g_enc_priv[32];
 static void rand_bytes(uint8_t*p,size_t n){
-  FILE*f=fopen("/dev/urandom","rb");
-  if(!f||fread(p,1,n,f)!=n){ fprintf(stderr,"urandom 失败\n"); exit(1); }
-  fclose(f); }
+  static int fd=-1;
+  if(fd<0){ fd=open("/dev/urandom",O_RDONLY); if(fd<0){ fprintf(stderr,"urandom 失败\n"); exit(1); } }
+  size_t got=0;
+  while(got<n){ ssize_t r=read(fd,p+got,n-got);
+    if(r<0&&again()) continue;
+    if(r<=0){ fprintf(stderr,"urandom 失败\n"); exit(1); }
+    got+=r; } }
 static void nonce12(uint8_t nonce[12],uint64_t ctr){
   memset(nonce,0,12);
   for(int i=0;i<8;i++) nonce[11-i]=(ctr>>(8*i))&0xff; }
@@ -231,12 +235,12 @@ static int enc_handshake(conn_t*k){
         if(aead_open_ctr(k,k->nfs_key,&k->nfs_ctr,NULL,0,k->hsbuf+48,18,lenb))
           return -1; }
       k->pad_need=(lenb[0]<<8)|lenb[1];
-      if(k->pad_need<1216||k->pad_need>2048) return -1;
+      if(k->pad_need<1232||k->pad_need>2048) return -1;
       memmove(k->hsbuf,k->hsbuf+66,k->hs_n-66); k->hs_n-=66;
       k->hs_step=1; continue; }
     if(k->hs_step==1){
       if(k->hs_n<k->pad_need) return 0;
-      uint8_t pfs_pub[1216];
+      uint8_t pfs_pub[2048];
       if(aead_open_ctr(k,k->nfs_key,&k->nfs_ctr,NULL,0,k->hsbuf,k->pad_need,pfs_pub))
         return -1;
       memmove(k->hsbuf,k->hsbuf+k->pad_need,k->hs_n-k->pad_need);
@@ -291,6 +295,7 @@ static int enc_handshake(conn_t*k){
       k->hs_n-=k->pad_need;
       // hsbuf 残留是 record 字节, 退回 mid 头部
       if(k->hs_n){
+        if(k->hs_n+k->mid_n>sizeof k->mid) return -1;
         memmove(k->mid+k->hs_n,k->mid,k->mid_n);
         memcpy(k->mid,k->hsbuf,k->hs_n); k->mid_n+=k->hs_n; k->hs_n=0; }
       k->stage=ST_VLESS;
@@ -304,7 +309,7 @@ static int enc_records(conn_t*k){
     if(k->mid_n<5) return 0;
     if(k->mid[0]!=23||k->mid[1]!=3||k->mid[2]!=3) return -1;
     size_t l=(k->mid[3]<<8)|k->mid[4];
-    if(l<17||l>16640) return -1;
+    if(l<17||l>BUFSZ-5) return -1;
     if(k->mid_n<5+l) return 0;
     if(k->up_n+(l-16)>BUFSZ) return 0;      // up 满, 等排空
     if(aead_open_ctr(k,k->peer_key,&k->peer_ctr,k->mid,5,k->mid+5,l,k->up+k->up_n))
@@ -336,6 +341,9 @@ static int hs_done(conn_t*k){                    // 请求头齐了: 校验并�
   char*key=NULL;
   for(char*line=strtok(k->req,"\r\n");line;line=strtok(NULL,"\r\n"))
     if(!strncasecmp(line,"Sec-WebSocket-Key:",18)){ key=line+18; while(*key==' ')key++; }
+  if(key&&strlen(key)>200){
+    const char*r="HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    queue_raw(k,r,strlen(r)); k->stage=ST_DRAIN; k->drain_end=now()+2; return 1; }
   if(strcmp(method,"GET")||strcmp(path,g_path)||!key){
     const char*r="HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     queue_raw(k,r,strlen(r)); k->stage=ST_DRAIN; k->drain_end=now()+2; return 1; }
@@ -501,6 +509,8 @@ int main(int argc,char**argv){
     snprintf(g_path,sizeof g_path,"%s",argv[3]);
   }else{ fprintf(stderr,"用法: %s -c <conf> | <port> <uuid> <path>\n",argv[0]); return 1; }
   if(parse_uuid(uuid_s,g_uuid)){ fprintf(stderr,"uuid 格式不对\n"); return 1; }
+  int port=atoi(port_s);
+  if(port<1||port>65535){ fprintf(stderr,"port 非法\n"); return 1; }
   if(enc_s[0]){
     if(b64url_decode(enc_s,g_enc_priv,32)){ fprintf(stderr,"enc_key 格式不对\n"); return 1; }
     g_enc=1; }
@@ -509,12 +519,12 @@ int main(int argc,char**argv){
   if(s>=0){
     setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);
     setsockopt(s,IPPROTO_IPV6,IPV6_V6ONLY,&off,sizeof off);
-    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(atoi(port_s))};
+    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(port)};
     if(bind(s,(struct sockaddr*)&addr,sizeof addr)){ close(s); s=-1; } }
   if(s<0){
     s=socket(AF_INET,SOCK_STREAM,0);
     if(s>=0){ setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);
-      struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(atoi(port_s))};
+      struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(port)};
       if(bind(s,(struct sockaddr*)&addr,sizeof addr)){ close(s); s=-1; } } }
   if(s<0||listen(s,128)||nonblock(s)){ perror("bind/listen"); return 1; }
   printf("vless-ws listening :%s (single process%s)\n",port_s,g_enc?", encryption":""); fflush(stdout);
@@ -576,7 +586,7 @@ static const uint64_t RC[24]={
  0x8000000080008081ULL,0x8000000000008080ULL,0x0000000080000001ULL,0x8000000080008008ULL};
 static const int RHO[25]={0,1,62,28,27,36,44,6,55,20,3,10,43,25,39,41,45,15,21,8,18,2,61,56,14};
 static const int PI[25]={0,10,20,5,15,16,1,11,21,6,7,17,2,12,22,23,8,18,3,13,14,24,9,19,4};
-#define ROL64(x,n) (((x)<<(n))|((x)>>(64-(n))))
+#define ROL64(x,n) ((n)?(((x)<<(n))|((x)>>(64-(n)))):(x))
 static void keccak_f(uint64_t s[25]){
   for(int round=0;round<24;round++){
     uint64_t c[5],d[5],b[25];
