@@ -313,7 +313,7 @@ static int conn_tick(conn_t*k){
     return 0; }
   if(k->stage==ST_DRAIN) return (k->out_off>=k->out_n&&tm>k->drain_end)?-1:0;
   // ST_RELAY：允许 TCP 半关闭，客户端停止上传后仍继续排空目标端下行
-  if(!k->ceof){ int pr=parse(k); if(pr<0 || pr>0) k->ceof=1; }
+  { int pr=parse(k); if(pr<0 || pr>0) k->ceof=1; } // ceof 后继续解帧排空 in[] 残留, 否则半关闭丢尾
   out_compact(k);
   if(k->ceof && k->up_off>=k->up_n && !k->tshut && k->t>=0){
     shutdown(k->t,SHUT_WR); k->tshut=1;

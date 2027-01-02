@@ -6,7 +6,7 @@
 set -eu
 
 # 二进制下载地址: 改成你 GitHub 仓库的 release 直链, 文件名 vless-ws-amd64 / vless-ws-arm64
-BASE_URL=${BASE_URL:-https://raw.githubusercontent.com/chaox7061/vless-ws/v3.1/bin}
+BASE_URL=${BASE_URL:-https://raw.githubusercontent.com/chaox7061/vless-ws/v3.2/bin}
 BIN=/usr/local/bin/vless-ws-c
 INFO=/root/vless_ws_c_node.txt
 CONF=/etc/vless-ws-c.conf
@@ -112,7 +112,7 @@ TLS: 开启  SNI/Host: $DOMAIN
 源站端口: $PORT
 
 分享链接:
-vless://$UUID@$DOMAIN:443?encryption=none&security=tls&sni=$DOMAIN&fp=chrome&alpn=http%2F1.1&type=ws&host=$DOMAIN&path=%2F$WSPATH#CF-WS-C
+vless://$UUID@$DOMAIN:443?encryption=none&security=tls&sni=$DOMAIN&fp=chrome&alpn=http%2F1.1&type=ws&host=$DOMAIN&path=%2F$WSPATH#CF-WS-C-v3.2
 EOF
   echo; cat $INFO
   printf "\n已保存到 %s\n" "$INFO"
