@@ -412,7 +412,7 @@ static int conn_tick(conn_t*k){
     return 0; }
   if(k->stage==ST_DRAIN) return (k->out_off>=k->out_n&&tm>k->drain_end)?-1:0;
   // ST_RELAY
-  if(!k->ceof&&parse(k,g_enc?k->mid:k->up,g_enc?&k->mid_n:&k->up_n)) k->ceof=1;
+  if(parse(k,g_enc?k->mid:k->up,g_enc?&k->mid_n:&k->up_n)&&!k->ceof) k->ceof=1; // ceof 后继续解帧排空 in[] 残留, 否则半关闭丢尾
   if(g_enc&&enc_records(k)<0) k->ceof=1;
   out_compact(k);
   if(k->teof&&!k->fin&&!k->out_n){ uint8_t code[2]={0x03,0xe8}; queue_ctl(k,8,code,2); k->fin=1; }
