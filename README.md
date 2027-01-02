@@ -12,6 +12,7 @@ Optional VLESS Encryption (ML-KEM-768 + X25519, native, 1-RTT, hand-written cryp
 | v3 | single-process poll |
 | v3.1 | strict WS validation, bidirectional starvation fix |
 | v3.2 | v3.1 + half-close tail-loss fix (plaintext) |
+| v3.3 | v3.2 + ?ed= early data (query strip + Sec-WebSocket-Protocol) |
 | v4 | VLESS Encryption (has stack overflow, do not use) |
 | v4.1 | overflow + boundary fixes |
 | v4.2 | v4.1 + ed early data (recommended) |
